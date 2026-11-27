@@ -18,7 +18,14 @@ def main():
     parser.add_argument('--days', type=int, default=1)
     parser.add_argument('--all', action='store_true')
     parser.add_argument('--no-download', action='store_true')
+    parser.add_argument('--reprocess', action='store_true', help='Re-read previously imported local reports')
+    parser.add_argument('--dry-run', action='store_true', help='Test local reports without changing JSON or CSV')
     args = parser.parse_args()
+    if args.dry_run:
+        args.no_download = True
+        args.reprocess = True
+    import pymupdf
+    print('RiceGuard updater V5 | PyMuPDF', pymupdf.VersionBind)
     if args.days < 1:
         parser.error('--days must be positive')
     if not args.no_download:
@@ -38,27 +45,41 @@ def main():
     if not files and not rows:
         raise SystemExit('No PDF or existing prices found')
     added = 0
+    no_regional = 0
+    failures = []
     for name, path in sorted(files.items()):
-        if name in seen:
+        if name in seen and not args.reprocess:
             print('[ALREADY IMPORTED]', name)
             continue
-        dt, items = read_pdf(path)
-        m = re.match(r'pricerice(\d{2})(\d{2})(\d{4})', name, re.I)
-        if m:
-            d, mo, y = map(int, m.groups())
-            expected = date(y - 543 if y >= 2400 else y, mo, d).isoformat()
-            if dt != expected:
-                raise ValueError(f'Date mismatch: {name}: {dt} != {expected}')
+        try:
+            dt, items = read_pdf(path)
+            m = re.match(r'pricerice(\d{2})(\d{2})(\d{4})', name, re.I)
+            if m:
+                d, mo, y = map(int, m.groups())
+                expected = date(y - 543 if y >= 2400 else y, mo, d).isoformat()
+                if dt != expected:
+                    raise ValueError(f'Date mismatch: {name}: {dt} != {expected}')
+        except Exception as exc:
+            failures.append((name, str(exc)))
+            print("[PARSE ERROR]", name, exc)
+            continue
         if not any(r['min_price'] is not None for r in items):
+            no_regional += 1
             print('[NO REGIONAL PRICES]', name)
             continue
         # Replace a report date as a unit, not a mix of two report versions.
         rows = [r for r in rows if r['date'] != dt] + items
         added += 1
         print('[IMPORTED]', dt, name, len(items), 'rows')
+    with (BASE / 'rice_import_errors.csv').open('w', encoding='utf-8-sig', newline='') as f:
+        writer = csv.writer(f)
+        writer.writerow(['filename', 'error'])
+        writer.writerows(failures)
     if not rows:
         raise SystemExit('No regional prices found; existing files unchanged')
-    if not added and target.exists() and (BASE / 'rice_prices.csv').exists():
+    if args.dry_run:
+        print('[DRY RUN] Existing JSON and CSV unchanged')
+    elif not added and target.exists() and (BASE / 'rice_prices.csv').exists():
         print('[NO UPDATE] Existing JSON and CSV unchanged')
     else:
         rows.sort(key=lambda r: (r['date'], r['province'], r['rice_type'], r.get('crop_year') or '', r['condition']))
@@ -74,6 +95,10 @@ def main():
             c.replace(BASE / c.name)
             j.replace(target)
         print('[SAVED]', target)
+    print('Failed to parse:', len(failures))
+    print('No regional prices:', no_regional)
+    print('Dates in database:', len({r['date'] for r in rows}))
+    print('Error report:', BASE / 'rice_import_errors.csv')
     print('Imported reports:', added)
     print('Total rows:', len(rows))
     print('Latest data:', max(r['date'] for r in rows if r['min_price'] is not None))
